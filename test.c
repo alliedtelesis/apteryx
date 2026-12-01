@@ -4132,6 +4132,160 @@ test_provide_different_process ()
     CU_ASSERT (assert_apteryx_empty ());
 }
 
+static int count_threads (const char *name);
+
+void
+test_provide_worker_idle_exit ()
+{
+    const char *path = TEST_PATH"/interfaces/eth0/state";
+    const char *value = NULL;
+    uint64_t idle_us = rpc_worker_idle_us;
+
+    /* Start again, so no worker is waiting with the usual timeout */
+    apteryx_shutdown ();
+    rpc_worker_idle_us = 100000;
+    apteryx_init (apteryx_debug);
+    CU_ASSERT (apteryx_provide (path, test_provide_callback_up));
+
+    /* A worker does the request, then waits for more */
+    CU_ASSERT ((value = apteryx_get (path)) != NULL);
+    CU_ASSERT (value && strcmp (value, "up") == 0);
+    free ((void *) value);
+    CU_ASSERT (count_threads ("apteryx_worker") > 0);
+
+    /* With nothing more to do, it exits */
+    usleep (3 * rpc_worker_idle_us);
+    CU_ASSERT (count_threads ("apteryx_worker") == 0);
+
+    /* And another does the next request */
+    CU_ASSERT ((value = apteryx_get (path)) != NULL);
+    CU_ASSERT (value && strcmp (value, "up") == 0);
+    free ((void *) value);
+
+    apteryx_unprovide (path, test_provide_callback_up);
+    rpc_worker_idle_us = idle_us;
+    CU_ASSERT (assert_apteryx_empty ());
+}
+
+/* Requests being done now, and the most at once */
+static int test_provide_busy = 0;
+static int test_provide_busy_max = 0;
+
+static char*
+test_provide_callback_busy (const char *path)
+{
+    int busy = g_atomic_int_add (&test_provide_busy, 1) + 1;
+    int max;
+
+    while ((max = g_atomic_int_get (&test_provide_busy_max)) < busy &&
+           !g_atomic_int_compare_and_exchange (&test_provide_busy_max, max, busy))
+        ;
+    usleep (50000);
+    g_atomic_int_add (&test_provide_busy, -1);
+    return strdup ("up");
+}
+
+static void*
+test_provide_get_client (void *data)
+{
+    const char *value = apteryx_get ((const char *) data);
+    bool ok = value && strcmp (value, "up") == 0;
+
+    free ((void *) value);
+    return (void *) (uintptr_t) ok;
+}
+
+void
+test_provide_many_at_once ()
+{
+    const char *path = TEST_PATH"/interfaces/eth0/state";
+    pthread_t clients[16];
+    void *ok;
+
+    test_provide_busy = test_provide_busy_max = 0;
+    CU_ASSERT (apteryx_provide (path, test_provide_callback_busy));
+
+    /* Twice as many requests as there are workers: all are done, up to 8 at once */
+    for (int i = 0; i < 16; i++)
+        pthread_create (&clients[i], NULL, test_provide_get_client, (void *) path);
+    for (int i = 0; i < 16; i++)
+    {
+        pthread_join (clients[i], &ok);
+        CU_ASSERT (ok != NULL);
+    }
+    CU_ASSERT (test_provide_busy_max > 1);
+    CU_ASSERT (test_provide_busy_max <= 8);
+
+    apteryx_unprovide (path, test_provide_callback_busy);
+    CU_ASSERT (assert_apteryx_empty ());
+}
+
+/* Not in apteryx.h: called as the library is unloaded */
+bool apteryx_halt (void);
+
+/* Set by the halting provider's callback when it starts and when it is done */
+static int test_provide_halt_started = 0;
+static int test_provide_halt_done = 0;
+
+static char*
+test_provide_callback_halt (const char *path)
+{
+    g_atomic_int_set (&test_provide_halt_started, 1);
+    usleep (300000);
+    g_atomic_int_set (&test_provide_halt_done, 1);
+    return strdup ("up");
+}
+
+/* Wait (up to 2s) for a flag */
+static bool
+test_wait_for (int *flag)
+{
+    for (int i = 0; i < 2000 && !g_atomic_int_get (flag); i++)
+        usleep (1000);
+    return g_atomic_int_get (flag);
+}
+
+void
+test_provide_halt ()
+{
+    const char *path = TEST_PATH"/interfaces/eth0/state";
+    const char *value = NULL;
+    int pid;
+    int status;
+
+    apteryx_shutdown ();
+    if ((pid = fork ()) == 0)
+    {
+        /* The provider halts while it is doing a request, then exits, as a process does
+         * (apteryx_halt is the library's destructor: it is not followed by a shutdown) */
+        apteryx_init (apteryx_debug);
+        apteryx_provide (path, test_provide_callback_halt);
+        bool started = test_wait_for (&test_provide_halt_started);
+        apteryx_unprovide (path, test_provide_callback_halt);
+        apteryx_halt ();
+        bool done = test_wait_for (&test_provide_halt_done);
+        /* Time to send the response */
+        usleep (100000);
+        _exit (started && done ? 0 : 1);
+    }
+    else if (pid > 0)
+    {
+        /* The request being done when the provider halts is finished */
+        apteryx_init (apteryx_debug);
+        usleep (RPC_TIMEOUT_US / 4);
+        CU_ASSERT ((value = apteryx_get (path)) != NULL);
+        CU_ASSERT (value && strcmp (value, "up") == 0);
+        free ((void *) value);
+        waitpid (pid, &status, 0);
+        CU_ASSERT (WIFEXITED (status) && WEXITSTATUS (status) == 0);
+    }
+    else
+    {
+        CU_ASSERT (0);
+    }
+    CU_ASSERT (assert_apteryx_empty ());
+}
+
 static char*
 test_provide_callback_get_cb (const char *path)
 {
@@ -9978,7 +10132,7 @@ test_deadlock ()
     usleep (1000);
     apteryx_shutdown ();
     CU_ASSERT (count_threads ("rpc") == 0);
-    CU_ASSERT (count_threads ("pool") == 0);
+    CU_ASSERT (count_threads ("apteryx_worker") == 0);
     apteryx_init (false);
 
     usleep (5 * 1000 * 1000);
@@ -10018,7 +10172,7 @@ test_deadlock2 ()
     usleep (200);
     apteryx_shutdown ();
     CU_ASSERT (count_threads ("rpc") == 0);
-    CU_ASSERT (count_threads ("pool") == 0);
+    CU_ASSERT (count_threads ("apteryx_worker") == 0);
     apteryx_init (false);
 
     usleep (5 * 1000 * 1000);
@@ -12331,6 +12485,9 @@ static CU_TestInfo tests_api_provide[] = {
     { "provide remove handler", test_provide_remove_handler },
     { "provide from different threads", test_provide_different_thread },
     { "provide from different process", test_provide_different_process },
+    { "provide worker exits when idle", test_provide_worker_idle_exit },
+    { "provide many at once", test_provide_many_at_once },
+    { "provide halt", test_provide_halt },
     { "provide callback get", test_provide_callback_get },
     { "provide callback get null", test_provide_callback_get_null },
     { "provide search", test_provide_search },
