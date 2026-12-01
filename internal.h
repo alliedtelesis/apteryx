@@ -259,6 +259,7 @@ typedef struct rpc_instance_s *rpc_instance;
 typedef struct rpc_client_t *rpc_client;
 #define RPC_TEST_DELAY_MASK 0x7FF
 extern bool rpc_test_random_watch_delay;
+extern uint64_t rpc_worker_idle_us;
 typedef struct rpc_message_t
 {
     /* Raw buffer */

@@ -25,6 +25,22 @@
  * Provides the service, service
  * Connects to the remote service using the descriptor
  */
+/* The fast workers of an instance: threads of its own, started by the thread that
+ * gives them work. Not a GThreadPool: in newer GLib (2.79 and 2.90, not 2.72) a
+ * shared pool's threads are made by a process-wide "pool-spawner" thread, which a
+ * process forked after using one does not have, so its first request would wait
+ * for ever. */
+struct rpc_workers_s {
+    GMutex lock;
+    GCond cond;
+    GQueue queue;       /* Work no worker has taken yet */
+    int running;        /* Worker threads */
+    int idle;           /* Of those, waiting for work */
+    GList *finished;    /* Workers that have exited, to join */
+    bool halted;        /* Take no more work, and exit */
+    bool stopping;      /* Do the work queued, and exit */
+};
+
 struct rpc_instance_s {
     /* Protect the instance */
     pthread_mutex_t lock;
@@ -39,7 +55,7 @@ struct rpc_instance_s {
     rpc_service server;
     /* Fast workers */
     sigset_t worker_sigmask;
-    GThreadPool *workers;
+    struct rpc_workers_s workers;
     /* Slow worker and background task thread */
     GMainContext *slow_context;
     GMainLoop *slow_loop;
@@ -56,6 +72,11 @@ struct rpc_instance_s {
 
 /* Garbage collection timer */
 #define RPC_GC_TIMEOUT_US (10 * RPC_TIMEOUT_US)
+
+/* Fast workers: the most at once, and how long one waits for work before it exits
+ * (a variable for the tests) */
+#define RPC_MAX_WORKERS 8
+uint64_t rpc_worker_idle_us = 15 * G_USEC_PER_SEC;
 
 /* Force test delay */
 bool rpc_test_random_watch_delay = false;
@@ -149,6 +170,89 @@ exit:
     /* Restore the process sigmask */
     if (sigmask)
         pthread_sigmask (SIG_SETMASK, sigmask, &oldmask);
+}
+
+/* A fast worker: does queued work until it is halted, or is stopping and the queue
+ * is empty, or has waited rpc_worker_idle_us with nothing to do */
+static gpointer
+worker_thread_fn (gpointer data)
+{
+    rpc_instance rpc = (rpc_instance) data;
+    struct rpc_workers_s *workers = &rpc->workers;
+    struct rpc_work_s *work;
+
+    g_mutex_lock (&workers->lock);
+    while (!workers->halted)
+    {
+        work = (struct rpc_work_s *) g_queue_pop_head (&workers->queue);
+        if (work)
+        {
+            g_mutex_unlock (&workers->lock);
+            worker_func (work, &rpc->worker_sigmask);
+            g_mutex_lock (&workers->lock);
+            continue;
+        }
+        if (workers->stopping)
+            break;
+
+        /* Wait for work */
+        gint64 end = g_get_monotonic_time () + rpc_worker_idle_us;
+        bool timed_out = false;
+        workers->idle++;
+        while (!workers->halted && !workers->stopping && !timed_out &&
+               g_queue_is_empty (&workers->queue))
+        {
+            timed_out = !g_cond_wait_until (&workers->cond, &workers->lock, end);
+        }
+        workers->idle--;
+        if (timed_out && g_queue_is_empty (&workers->queue))
+            break;
+    }
+    workers->running--;
+    workers->finished = g_list_prepend (workers->finished, g_thread_self ());
+    /* Tell rpc_shutdown */
+    g_cond_broadcast (&workers->cond);
+    g_mutex_unlock (&workers->lock);
+    return NULL;
+}
+
+/* Give work to the fast workers, starting another if there is more work than idle workers */
+static void
+workers_push (rpc_instance rpc, struct rpc_work_s *work)
+{
+    struct rpc_workers_s *workers = &rpc->workers;
+
+    g_mutex_lock (&workers->lock);
+    if (workers->stopping)
+    {
+        /* Shutting down: no worker will take it */
+        g_mutex_unlock (&workers->lock);
+        work_destroy (work);
+        return;
+    }
+    g_queue_push_tail (&workers->queue, work);
+    if (!workers->halted && (int) g_queue_get_length (&workers->queue) > workers->idle &&
+        workers->running < RPC_MAX_WORKERS)
+    {
+        GError *error = NULL;
+        GThread *thread = g_thread_try_new ("apteryx_worker", worker_thread_fn, rpc, &error);
+        if (thread)
+        {
+            /* Its reference is dropped when it is joined */
+            workers->running++;
+        }
+        else
+        {
+            ERROR ("RPC: Failed to start a worker: %s\n", error ? error->message : "");
+            g_clear_error (&error);
+        }
+    }
+    g_cond_signal (&workers->cond);
+    GList *finished = g_steal_pointer (&workers->finished);
+    g_mutex_unlock (&workers->lock);
+
+    /* Join workers that exited when idle */
+    g_list_free_full (finished, (GDestroyNotify) g_thread_join);
 }
 
 static gboolean
@@ -358,12 +462,7 @@ request_cb (rpc_socket sock, rpc_id id, void *buffer, size_t len)
     }
     else
     {
-        if (!rpc->workers)
-        {
-            rpc->workers = g_thread_pool_new ((GFunc)worker_func, (gpointer)&rpc->worker_sigmask,
-                                              8, FALSE, NULL);
-        }
-        g_thread_pool_push (rpc->workers, work, NULL);
+        workers_push (rpc, work);
     }
 }
 
@@ -386,6 +485,9 @@ rpc_init (int timeout, bool reuse_sock, rpc_msg_handler handler)
 
     /* Create a new RPC instance */
     pthread_mutex_init (&rpc->lock, NULL);
+    g_mutex_init (&rpc->workers.lock);
+    g_cond_init (&rpc->workers.cond);
+    g_queue_init (&rpc->workers.queue);
     pthread_sigmask (SIG_SETMASK, NULL, &rpc->worker_sigmask);
     rpc->timeout = timeout;
     rpc->reuse_sock = reuse_sock;
@@ -432,8 +534,11 @@ rpc_halt (rpc_instance rpc)
     if (rpc)
     {
         pthread_mutex_lock (&rpc->lock);
-        if (rpc->workers)
-            g_thread_pool_set_max_threads (rpc->workers, 0, NULL);
+        /* The workers finish what they are doing and exit */
+        g_mutex_lock (&rpc->workers.lock);
+        rpc->workers.halted = true;
+        g_cond_broadcast (&rpc->workers.cond);
+        g_mutex_unlock (&rpc->workers.lock);
 
         if (rpc->clients)
         {
@@ -452,27 +557,32 @@ rpc_shutdown (rpc_instance rpc)
 
     DEBUG ("RPC: Shutdown Instance (%p)\n", rpc);
 
-    /* Need to wait until all threads are cleaned up */
-    if (rpc->workers)
+    /* The workers do the work queued and exit: wait for them all */
+    g_mutex_lock (&rpc->workers.lock);
+    rpc->workers.stopping = true;
+    g_cond_broadcast (&rpc->workers.cond);
+    gint64 end = g_get_monotonic_time () + RPC_TIMEOUT_US;
+    bool reported = false;
+    while (rpc->workers.running > 0)
     {
-        for (i=0; i<10; i++)
+        if (reported)
+            g_cond_wait (&rpc->workers.cond, &rpc->workers.lock);
+        else if (!g_cond_wait_until (&rpc->workers.cond, &rpc->workers.lock, end) &&
+                 rpc->workers.running > 0)
         {
-            g_thread_pool_stop_unused_threads ();
-            if (g_thread_pool_unprocessed (rpc->workers) == 0 &&
-                g_thread_pool_get_num_threads (rpc->workers) == 0 &&
-                g_thread_pool_get_num_unused_threads () == 0)
-            {
-                break;
-            }
-            else if (i >= 9)
-            {
-                ERROR ("RPC: Worker threads not shutting down\n");
-            }
-            g_usleep (RPC_TIMEOUT_US / 10);
+            /* Still wait: they may be using the instance */
+            ERROR ("RPC: Worker threads not shutting down\n");
+            reported = true;
         }
-        g_thread_pool_free (rpc->workers, FALSE, TRUE);
-        rpc->workers = NULL;
     }
+    /* Work left when halted */
+    struct rpc_work_s *work;
+    while ((work = (struct rpc_work_s *) g_queue_pop_head (&rpc->workers.queue)) != NULL)
+        work_destroy (work);
+    GList *finished = g_steal_pointer (&rpc->workers.finished);
+    g_mutex_unlock (&rpc->workers.lock);
+    /* So none is left when we return */
+    g_list_free_full (finished, (GDestroyNotify) g_thread_join);
     if (rpc->slow_loop)
     {
         for (i=0; i<10; i++)
@@ -506,6 +616,8 @@ rpc_shutdown (rpc_instance rpc)
     rpc->clients = NULL;
 
     /* Free instance */
+    g_cond_clear (&rpc->workers.cond);
+    g_mutex_clear (&rpc->workers.lock);
     g_free ((void*) rpc);
     rpc = NULL;
 }
