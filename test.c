@@ -2806,17 +2806,16 @@ test_refresh_query_callback (const char *path)
     _cb_count++;
 
     apteryx_set_int (TEST_PATH"/dpi/detailed-statistics", "packets", _cb_count);
-    GNode *dataset = APTERYX_NODE (NULL, TEST_PATH"/dpi/detailed-statistics");
+    GNode *dataset = APTERYX_NODE (NULL, g_strdup (TEST_PATH"/dpi/detailed-statistics"));
     for (int i = 0; i < 128; i++)
     {
-        char name[64];
-        snprintf (name, sizeof (name), "dataset%d", i);
-        GNode *n = APTERYX_NODE (dataset, name);
+        GNode *n = APTERYX_NODE (dataset, g_strdup_printf ("dataset%d", i));
         APTERYX_LEAF_INT (n, "packets", i);
         APTERYX_LEAF_INT (n, "packets_in", i);
         APTERYX_LEAF_INT (n, "packets_out", i);
         APTERYX_LEAF_INT (n, "bytes", i);
     }
+    apteryx_free_tree (dataset);
     return _cb_timeout;
 }
 
