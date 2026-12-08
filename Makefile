@@ -130,6 +130,8 @@ install: all
 	@install -D $(BUILDDIR)/apteryx $(DESTDIR)/$(PREFIX)/bin/
 	@install -d $(DESTDIR)/$(PREFIX)/lib/pkgconfig
 	@install -D apteryx.pc $(DESTDIR)/$(PREFIX)/lib/pkgconfig/
+	@install -d $(DESTDIR)/$(PREFIX)/share/apteryx/lua
+	@install -D -m 644 meta/apteryx.lua $(DESTDIR)/$(PREFIX)/share/apteryx/lua/
 
 clean:
 	@echo "Cleaning..."
